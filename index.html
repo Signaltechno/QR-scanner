@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c2944">
+  <title>Signal Inventory · Camera Scanner</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root{font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:#eaf3fa;background:#071a2a}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at top,#123b5b 0,#071a2a 58%);padding:20px}
+    .shell{width:min(760px,100%);margin:0 auto}.top{display:flex;align-items:center;gap:12px;margin:8px 0 18px}
+    .logo{width:42px;height:42px;border-radius:12px;background:#0878d1;display:grid;place-items:center;font-size:21px;font-weight:900;color:#fff}
+    h1{font-size:20px;margin:0}.sub{font-size:12px;color:#a8bdcc;margin-top:4px}
+    .panel{background:#fff;color:#263746;border-radius:16px;padding:18px;box-shadow:0 18px 55px #0005}
+    .panel h2{font-size:17px;margin:0 0 6px}.intro{font-size:13px;line-height:1.55;color:#728190;margin:0 0 14px}
+    #reader{width:100%;min-height:260px;background:#0b1e2d;border-radius:12px;overflow:hidden}
+    #reader video{object-fit:cover;border-radius:10px}#reader img{max-width:100%}
+    .status{margin-top:13px;border-radius:9px;padding:12px 13px;background:#eef6fc;color:#34536b;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+    .status.error{background:#fff0f0;color:#a52f39}.status.success{background:#eaf8f0;color:#18734e}
+    .actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}.btn{border:0;border-radius:8px;padding:12px 16px;font-size:13px;font-weight:750;cursor:pointer}
+    .primary{background:#0878d1;color:white}.secondary{background:#eef2f5;color:#455665}.btn:disabled{opacity:.5;cursor:not-allowed}
+    .scan-result{margin-top:12px;display:none}.scan-result.show{display:block}.scan-code{font-size:19px;font-weight:800;letter-spacing:.4px;word-break:break-all;padding:12px;background:#f4f7f9;border-radius:8px;margin-top:7px;color:#17344e}
+    .foot{color:#9db1bf;font-size:11px;text-align:center;margin:16px 8px 0;line-height:1.5}
+    @media(max-width:520px){body{padding:12px}.panel{padding:13px}#reader{min-height:230px}h1{font-size:18px}}
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="top"><div class="logo">S</div><div><h1>Signal Inventory</h1><div class="sub">Barcode & QR camera scanner</div></div></header>
+    <section class="panel">
+      <h2>Scan barcode / QR code</h2>
+      <p class="intro">Position the barcode inside the frame. Use the rear camera when available. When a code is detected, it is sent securely back to the inventory page that opened this scanner.</p>
+      <div id="reader"></div>
+      <div id="status" class="status" role="status" aria-live="polite">Preparing camera… Please allow camera permission when your browser asks.</div>
+      <div id="scanResult" class="scan-result"><strong>Scanned code</strong><div id="scanCode" class="scan-code"></div></div>
+      <div class="actions">
+        <button id="retryBtn" class="btn primary" type="button" onclick="startScanner()" hidden>Try camera again</button>
+        <button id="copyBtn" class="btn secondary" type="button" onclick="copyCode()" hidden>Copy code</button>
+        <button id="cancelBtn" class="btn secondary" type="button" onclick="cancelScanner()">Cancel</button>
+      </div>
+    </section>
+    <p class="foot">Camera access is provided by this standalone HTTPS page. The Google Apps Script inventory page receives only the scanned code; no inventory records or login credentials are sent to this page.</p>
+  </main>
+<script>
+'use strict';
+const params=new URLSearchParams(window.location.search);
+const requestId=params.get('requestId')||'';
+const returnOrigin=params.get('returnOrigin')||'';
+let scanner=null,finished=false,scannedValue='';
+const $=id=>document.getElementById(id);
+
+function setStatus(message,kind){
+  const el=$('status');el.textContent=message;el.className='status'+(kind?' '+kind:'');
+}
+function getSafeReturnOrigin(){
+  try{
+    const u=new URL(returnOrigin);
+    const trustedHost=u.hostname==='script.google.com'||u.hostname==='script.googleusercontent.com'||u.hostname.endsWith('.googleusercontent.com');
+    if(u.protocol!=='https:'||u.origin!==returnOrigin||!trustedHost) return '';
+    return u.origin;
+  }catch(e){return '';}
+}
+function sendToInventory(type,extra){
+  const targetOrigin=getSafeReturnOrigin();
+  if(!targetOrigin||!requestId||!window.opener||window.opener.closed) return false;
+  try{window.opener.postMessage(Object.assign({type:type,requestId:requestId},extra||{}),targetOrigin);return true;}
+  catch(e){return false;}
+}
+function readableError(error){
+  if(error===undefined||error===null)return 'Unknown camera error.';
+  if(typeof error==='string')return error;
+  const name=error.name||'';const message=error.message||String(error);
+  if(name==='NotAllowedError'||/permission|denied|notallowed/i.test(message))return 'Camera permission was denied. Allow camera access for this scanner website in your browser settings, then try again.';
+  if(name==='NotFoundError'||/device not found|no camera/i.test(message))return 'No camera was found on this device.';
+  if(name==='NotReadableError'||/could not start video source|device in use/i.test(message))return 'The camera is busy or being used by another app. Close other camera apps and try again.';
+  if(name==='OverconstrainedError')return 'The selected camera is unavailable. Try another camera or reload this page.';
+  return (name?name+': ':'')+message;
+}
+async function stopScanner(){
+  if(!scanner)return;
+  const current=scanner;scanner=null;
+  try{if(current.isScanning){await current.stop();}current.clear();}catch(e){/* stream may already be stopped */}
+}
+async function startScanner(){
+  if(finished)return;
+  $('retryBtn').hidden=true;
+  setStatus('Requesting camera access…');
+  if(!window.isSecureContext){setStatus('Camera access requires HTTPS. Open this scanner from its HTTPS hosting URL.','error');$('retryBtn').hidden=false;return;}
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){setStatus('This browser does not provide camera access. Update your browser or use a USB barcode scanner.','error');$('retryBtn').hidden=false;return;}
+  if(!window.Html5Qrcode||!window.Html5QrcodeSupportedFormats){setStatus('The scanner library did not load. Check your internet connection and reload this page.','error');$('retryBtn').hidden=false;return;}
+  try{
+    await stopScanner();
+    const cameras=await Html5Qrcode.getCameras();
+    if(!cameras||!cameras.length)throw new Error('No camera devices were detected.');
+    const rear=cameras.find(c=>/back|rear|environment|world/i.test(c.label||''));
+    const cameraId=(rear||cameras[0]).id;
+    scanner=new Html5Qrcode('reader');
+    const formats=[
+      Html5QrcodeSupportedFormats.QR_CODE,
+      Html5QrcodeSupportedFormats.CODE_128,
+      Html5QrcodeSupportedFormats.CODE_39,
+      Html5QrcodeSupportedFormats.CODE_93,
+      Html5QrcodeSupportedFormats.EAN_13,
+      Html5QrcodeSupportedFormats.EAN_8,
+      Html5QrcodeSupportedFormats.UPC_A,
+      Html5QrcodeSupportedFormats.UPC_E,
+      Html5QrcodeSupportedFormats.ITF,
+      Html5QrcodeSupportedFormats.CODABAR
+    ];
+    await scanner.start(cameraId,{fps:12,qrbox:(w,h)=>({width:Math.min(320,Math.floor(w*.86)),height:Math.min(220,Math.floor(h*.62))}),aspectRatio:1.333,formatsToSupport:formats,disableFlip:false},onCodeDetected,()=>{});
+    setStatus('Camera is ready. Hold a barcode or QR code inside the frame.');
+  }catch(error){
+    const message=readableError(error);
+    setStatus(message,'error');$('retryBtn').hidden=false;
+    sendToInventory('SIGNAL_INVENTORY_SCAN_ERROR',{message:message});
+    await stopScanner();
+  }
+}
+async function onCodeDetected(decodedText){
+  if(finished)return;
+  const code=String(decodedText||'').trim();if(!code)return;
+  finished=true;scannedValue=code;
+  await stopScanner();
+  $('scanCode').textContent=code;$('scanResult').classList.add('show');
+  $('retryBtn').hidden=true;$('copyBtn').hidden=false;$('cancelBtn').textContent='Close';
+  const sent=sendToInventory('SIGNAL_INVENTORY_SCAN_RESULT',{code:code});
+  setStatus(sent?'Code scanned and returned to the inventory app. You can close this tab.':'Code scanned, but the original inventory tab could not be reached. Copy the code and paste it into the inventory app.',sent?'success':'error');
+}
+async function copyCode(){
+  if(!scannedValue)return;
+  try{await navigator.clipboard.writeText(scannedValue);setStatus('Code copied. Paste it into the inventory app.','success');}
+  catch(e){setStatus('Select and copy the code shown above.','error');}
+}
+async function cancelScanner(){
+  if(!finished)sendToInventory('SIGNAL_INVENTORY_SCAN_CANCEL');
+  finished=true;await stopScanner();
+  try{window.close();}catch(e){}
+  $('cancelBtn').textContent='You can close this tab';
+  setStatus('Scanner closed. Return to the inventory app.');
+}
+window.addEventListener('beforeunload',()=>{try{if(scanner&&scanner.isScanning)scanner.stop();}catch(e){}});
+window.addEventListener('load',()=>{
+  if(!requestId||!getSafeReturnOrigin()){
+    setStatus('This scanner must be opened from the Signal Inventory application. Open the Camera button in the inventory app and try again.','error');
+    $('cancelBtn').textContent='Close';return;
+  }
+  startScanner();
+});
+</script>
+</body>
+</html>
